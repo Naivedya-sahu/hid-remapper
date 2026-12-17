@@ -2,7 +2,7 @@
 # Existing workflow runner only. No HID Remapper application code is compiled.
 set -euo pipefail
 cd "$(dirname "$0")"
-SOURCE=b43109e4d37e647449ff7a46d622c015c2de9760
+SOURCE=410a15ebdb4c047ad36eef693f6425463d3d92e9
 REPO=https://github.com/Naivedya-sahu/roba-ble-hid-bridge.git
 BUILD=/tmp/roba-xiao-source
 ARTIFACTS="$PWD/artifacts"
