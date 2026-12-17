@@ -80,5 +80,5 @@ build() {
 
 SELECTED_BUILDS="$*"
 
-# Passthrough test branch: only the XIAO nRF52840, named for the test.
-build xiao_passthrough v3.4.2 xiao_ble
+# Diagnostic branch: same XIAO target and SDK, observation-only LED build.
+build xiao_diagnostic v3.4.2 xiao_ble

@@ -23,6 +23,7 @@
 #include <zephyr/usb/usbd.h>
 
 #include "config.h"
+#include "diagnostic_led.h"
 #include "descriptor_parser.h"
 #include "globals.h"
 #include "our_descriptor.h"
@@ -131,10 +132,31 @@ static bool peers_only = true;
 
 static struct bt_le_conn_param* conn_param = BT_LE_CONN_PARAM(6, 6, 44, 400);
 
-static void activity_led_off_work_fn(struct k_work* work) {
-    gpio_pin_set_dt(&led0, false);
+// Node label selects physical green, not led1 alias (upstream maps that to blue).
+static const struct gpio_dt_spec diagnostic_green = GPIO_DT_SPEC_GET(DT_NODELABEL(led1), gpios);
+static atomic_t diagnostic_state = ATOMIC_INIT(1);
+
+static void diagnostic_progress(diagnostic::Phase phase) {
+    atomic_val_t previous;
+    do { previous = atomic_get(&diagnostic_state); }
+    while (!atomic_cas(&diagnostic_state, previous, diagnostic::progress(previous, phase)));
 }
-static K_WORK_DELAYABLE_DEFINE(activity_led_off_work, activity_led_off_work_fn);
+static void diagnostic_fault(diagnostic::Fault fault) {
+    atomic_val_t previous;
+    do { previous = atomic_get(&diagnostic_state); }
+    while (!atomic_cas(&diagnostic_state, previous, diagnostic::fault(previous, fault)));
+}
+#define DCHK(X, F) ({ int result = X; if (result != 0) { diagnostic_fault(diagnostic::Fault::F); LOG_ERR("%s returned %d", #X, result); } result == 0; })
+
+static void diagnostic_led_work_fn(struct k_work* work);
+static K_WORK_DELAYABLE_DEFINE(diagnostic_led_work, diagnostic_led_work_fn);
+static void diagnostic_led_work_fn(struct k_work* work) {
+    const uint32_t state = atomic_get(&diagnostic_state);
+    const uint64_t now = k_uptime_get();
+    gpio_pin_set_dt(&diagnostic_green, diagnostic::green(state, now));
+    gpio_pin_set_dt(&led0, diagnostic::red(state, now));
+    k_work_reschedule(&diagnostic_led_work, K_MSEC(50));
+}
 
 enum class LedMode {
     OFF = 0,
@@ -384,6 +406,9 @@ static struct bt_gatt_read_params report_ref_read_params;
 static void patch_report_types_next();
 
 static uint8_t on_report_ref_read(struct bt_conn* conn, uint8_t err, struct bt_gatt_read_params* params, const void* data, uint16_t length) {
+    if (err || (data && length != 2)) {
+        diagnostic_fault(diagnostic::Fault::REPORT_REFERENCE);
+    }
     if (err) {
         LOG_ERR("err=%d", err);
     } else if (data && (length == 2)) {
@@ -436,7 +461,7 @@ static void patch_report_types_next() {
         report_ref_read_params.single.handle = gatt_desc->handle;
         report_ref_read_params.single.offset = 0;
 
-        if (CHK(bt_gatt_read(conn, &report_ref_read_params))) {
+        if (DCHK(bt_gatt_read(conn, &report_ref_read_params), REPORT_REFERENCE)) {
             return;
         }
     }
@@ -445,7 +470,8 @@ static void patch_report_types_next() {
     // handles to a dead connection.
     struct bt_conn_info info;
     if (CHK(bt_conn_get_info(conn, &info)) && (info.state == BT_CONN_STATE_CONNECTED)) {
-        CHK(bt_hogp_handles_assign(patch_dm, patch_hogp));  // XXX disconnect if this fails?
+        diagnostic_progress(diagnostic::Phase::PREPARATION);
+        DCHK(bt_hogp_handles_assign(patch_dm, patch_hogp), HANDLE_ASSIGN);  // XXX disconnect if this fails?
     }
     CHK(bt_gatt_dm_data_release(patch_dm));
     patch_dm = NULL;
@@ -453,6 +479,7 @@ static void patch_report_types_next() {
 }
 
 static void discovery_completed_cb(struct bt_gatt_dm* dm, void* context) {
+    diagnostic_progress(diagnostic::Phase::REFERENCES);
     LOG_INF("");
     patch_broken_uuids(dm);
     patch_dm = dm;
@@ -462,11 +489,13 @@ static void discovery_completed_cb(struct bt_gatt_dm* dm, void* context) {
 }
 
 static void discovery_service_not_found_cb(struct bt_conn* conn, void* context) {
+    diagnostic_fault(diagnostic::Fault::HID_MISSING);
     LOG_WRN("");
     k_work_reschedule(&scan_start_work, K_MSEC(SCAN_DELAY_MS));
 }
 
 static void discovery_error_found_cb(struct bt_conn* conn, int err, void* context) {
+    diagnostic_fault(diagnostic::Fault::DISCOVERY);
     LOG_ERR("err=%d", err);
     k_work_reschedule(&scan_start_work, K_MSEC(SCAN_DELAY_MS));
 }
@@ -478,8 +507,9 @@ static const struct bt_gatt_dm_cb discovery_cb = {
 };
 
 static void gatt_discover_hids(struct bt_conn* conn) {
+    diagnostic_progress(diagnostic::Phase::HID);
     uint8_t conn_idx = bt_conn_index(conn);
-    if (!CHK(bt_gatt_dm_start(conn, (struct bt_uuid*) &BT_UUID_HIDS_, &discovery_cb, &hogps[conn_idx]))) {
+    if (!DCHK(bt_gatt_dm_start(conn, (struct bt_uuid*) &BT_UUID_HIDS_, &discovery_cb, &hogps[conn_idx]), DISCOVERY_START)) {
         discovery_started[conn_idx] = false;
         k_work_reschedule(&scan_start_work, K_MSEC(SCAN_DELAY_MS));
     }
@@ -558,10 +588,11 @@ static const struct bt_gatt_dm_cb dis_discovery_cb = {
 };
 
 static void gatt_discover(struct bt_conn* conn) {
+    diagnostic_progress(diagnostic::Phase::DIS);
     uint8_t conn_idx = bt_conn_index(conn);
     device_vid[conn_idx] = 0;
     device_pid[conn_idx] = 0;
-    if (!CHK(bt_gatt_dm_start(conn, (struct bt_uuid*) &BT_UUID_DIS_, &dis_discovery_cb, NULL))) {
+    if (!DCHK(bt_gatt_dm_start(conn, (struct bt_uuid*) &BT_UUID_DIS_, &dis_discovery_cb, NULL), DISCOVERY_START)) {
         discovery_started[conn_idx] = false;
         k_work_reschedule(&scan_start_work, K_MSEC(SCAN_DELAY_MS));
     }
@@ -600,7 +631,8 @@ static void connected(struct bt_conn* conn, uint8_t conn_err) {
 
     LOG_INF("%s", addr);
 
-    CHK(bt_conn_set_security(conn, BT_SECURITY_L2));
+    diagnostic_progress(diagnostic::Phase::LINK);
+    DCHK(bt_conn_set_security(conn, BT_SECURITY_L2), SECURITY_REQUEST);
 }
 
 static void disconnected(struct bt_conn* conn, uint8_t reason) {
@@ -608,6 +640,7 @@ static void disconnected(struct bt_conn* conn, uint8_t reason) {
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
+    diagnostic_fault(diagnostic::Fault::DISCONNECTED);
     LOG_INF("%s (reason=%u)", addr, reason);
 
     uint8_t conn_idx = bt_conn_index(conn);
@@ -644,6 +677,7 @@ static void security_changed(struct bt_conn* conn, bt_security_t level, enum bt_
             gatt_discover(conn);
         }
     } else {
+        diagnostic_fault(diagnostic::Fault::SECURITY_CHANGED);
         LOG_ERR("security failed: %s, level=%u, err=%d", addr, level, err);
     }
 }
@@ -689,8 +723,11 @@ static int8_t hogp_index(struct bt_hogp* hogp) {
 }
 
 static uint8_t hogp_notify_cb(struct bt_hogp* hogp, struct bt_hogp_rep_info* rep, uint8_t err, const uint8_t* data) {
-    k_work_reschedule(&activity_led_off_work, K_MSEC(50));  // XXX what if work_fn is currently running? it might turn the led off after we turn it on
-    gpio_pin_set_dt(&led0, true);
+    if (err || !data) {
+        diagnostic_fault(diagnostic::Fault::NOTIFICATION);
+    } else {
+        diagnostic_progress(diagnostic::Phase::REPORT);
+    }
 
     if (!data) {
         return BT_GATT_ITER_STOP;
@@ -765,25 +802,28 @@ static void hogp_ready_work_fn(struct k_work* work) {
         uint8_t conn_idx = bt_conn_index(bt_hogp_conn(item.hogp));
         device_connected_callback(conn_idx << 8, device_vid[conn_idx], device_pid[conn_idx], find_bond.found_idx);
 
+        diagnostic_progress(diagnostic::Phase::SUBSCRIBE);
         while (NULL != (rep = bt_hogp_rep_next(item.hogp, rep))) {
             if (bt_hogp_rep_type(rep) == BT_HIDS_REPORT_TYPE_INPUT) {
                 LOG_DBG("subscribing to report ID: %u", bt_hogp_rep_id(rep));
-                CHK(bt_hogp_rep_subscribe(item.hogp, rep, hogp_notify_cb));
+                DCHK(bt_hogp_rep_subscribe(item.hogp, rep, hogp_notify_cb), SUBSCRIBE);
             }
         }
 
-        CHK(bt_hogp_map_read(item.hogp, hogp_map_read_cb, 0, K_NO_WAIT));
+        DCHK(bt_hogp_map_read(item.hogp, hogp_map_read_cb, 0, K_NO_WAIT), REPORT_MAP);
     }
 }
 static K_WORK_DEFINE(hogp_ready_work, hogp_ready_work_fn);
 
 static void hogp_ready_cb(struct bt_hogp* hogp) {
+    diagnostic_progress(diagnostic::Phase::READY);
     struct hogp_ready_type q_item = { .hogp = hogp };
     CHK(k_msgq_put(&hogp_ready_q, &q_item, K_NO_WAIT));
     k_work_submit(&hogp_ready_work);
 }
 
 static void hogp_prep_error_cb(struct bt_hogp* hogp, int err) {
+    diagnostic_fault(diagnostic::Fault::PREPARATION);
     LOG_ERR("err=%d", err);
 }
 
@@ -1203,6 +1243,10 @@ int main() {
     my_mutexes_init();
     button_init();
     leds_init();
+    if (device_is_ready(diagnostic_green.port)) {
+        CHK(gpio_pin_configure_dt(&diagnostic_green, GPIO_OUTPUT_INACTIVE));
+        k_work_reschedule(&diagnostic_led_work, K_NO_WAIT);
+    }
     bt_init();
     CHK(settings_subsys_init());
     CHK(settings_register(&our_settings_handlers));
