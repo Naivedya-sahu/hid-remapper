@@ -1115,7 +1115,9 @@ static int remapper_settings_set(const char* name, size_t len, settings_read_cb 
 
     //    LOG_HEXDUMP_DBG(buffer, len, "");
 
-    load_config(buffer);
+    // Passthrough test build: a stored config is read but never applied, so the
+    // compiled defaults (globals.cc) always rule. Bonds live under "bt/" and are untouched.
+    // load_config(buffer);
 
     return 0;
 }
